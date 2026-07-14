@@ -1,9 +1,12 @@
+import os
+
 from qdrant_client import QdrantClient
 from qdrant_client.models import VectorParams, Distance, PointStruct
 
 
 class QdrantStorage:
-    def __init__(self, url: str = "http://localhost:6333", collection: str = "docs", dim: int = 3072):
+    def __init__(self, url: str = None, collection: str = "docs", dim: int = 3072):
+        url = url or os.getenv("QDRANT_URL", "http://localhost:6333")
         self.client = QdrantClient(url=url, timeout=30)
         self.collection = collection
 
@@ -34,12 +37,15 @@ class QdrantStorage:
         )
 
     def search(self, query_vector, top_k: int = 5):
-        results = self.client.search(
+        # query_points() is the current API; search() is deprecated and
+        # slated for removal in a future qdrant-client release.
+        response = self.client.query_points(
             collection_name=self.collection,
-            query_vector=query_vector,
+            query=query_vector,
             with_payload=True,
             limit=top_k,
         )
+        results = response.points
 
         contexts = []
         sources = set()

@@ -5,6 +5,7 @@ import datetime
 from fastapi import FastAPI
 import inngest
 import inngest.fast_api
+from openai import OpenAI
 from dotenv import load_dotenv
 
 from data_loader import load_and_chunk_pdf, embed_texts
@@ -14,6 +15,12 @@ from custom_types import RAGSearchResult, RAGUpsertResult, RAGChunkAndSrc
 load_dotenv()
 
 logger = logging.getLogger("uvicorn")
+
+# Chat model used to generate answers from retrieved context.
+CHAT_MODEL = "gpt-4o-mini"
+
+# Reuse a single OpenAI client (reads OPENAI_API_KEY from the environment).
+openai_client = OpenAI()
 
 inngest_client = inngest.Inngest(
     app_id="rag_app",
@@ -88,8 +95,8 @@ async def rag_ingest_pdf(ctx: inngest.Context, step: inngest.Step):
 )
 async def rag_query_pdf_ai(ctx: inngest.Context, step: inngest.Step):
     """
-    DEBUG VERSION: Only Qdrant search + fake embeddings.
-    NO LLM / OpenAI here, so it should always finish quickly.
+    Answer a question over the ingested PDFs:
+    embed the question, retrieve top-k chunks from Qdrant, then ask the LLM.
     """
 
     def _search() -> RAGSearchResult:
@@ -105,15 +112,47 @@ async def rag_query_pdf_ai(ctx: inngest.Context, step: inngest.Step):
             sources=found.get("sources", []),
         )
 
+    def _generate(found: RAGSearchResult) -> str:
+        question = ctx.event.data["question"]
+
+        if not found.contexts:
+            return (
+                "I couldn't find anything relevant in the ingested PDFs "
+                "to answer that question."
+            )
+
+        context_block = "\n\n---\n\n".join(found.contexts)
+        prompt = (
+            "Answer the question using ONLY the context below. "
+            "If the context does not contain the answer, say you don't know.\n\n"
+            f"Context:\n{context_block}\n\n"
+            f"Question: {question}\n\n"
+            "Answer:"
+        )
+
+        resp = openai_client.chat.completions.create(
+            model=CHAT_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You are a helpful assistant that answers "
+                    "questions strictly from the provided context.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+        )
+        return resp.choices[0].message.content or ""
+
     found: RAGSearchResult = await step.run(
         "embed-and-search",
         _search,
         output_type=RAGSearchResult,
     )
 
-    # Minimal debug-style answer
-    question = ctx.event.data["question"]
-    answer = f"(DEBUG) You asked: {question!r}. Retrieved {len(found.contexts)} chunks."
+    answer: str = await step.run(
+        "generate-answer",
+        lambda: _generate(found),
+    )
 
     return {
         "answer": answer,
